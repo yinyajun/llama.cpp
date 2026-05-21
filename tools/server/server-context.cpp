@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cmath>
 #include <exception>
 #include <memory>
 #include <filesystem>
@@ -35,6 +36,16 @@
 using json = nlohmann::ordered_json;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+static float eos_score_sigmoid(float x) {
+    if (x >= 0.0f) {
+        const float z = std::exp(-x);
+        return 1.0f / (1.0f + z);
+    }
+
+    const float z = std::exp(x);
+    return z / (1.0f + z);
+}
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
@@ -1749,6 +1760,42 @@ private:
         queue_results.send(std::move(res));
     }
 
+    void send_eos_score(const server_slot & slot, const llama_batch & batch) {
+        auto res = std::make_unique<server_task_result_eos_score>();
+        res->id           = slot.task->id;
+        res->index        = slot.task->index;
+        res->n_tokens     = slot.task->n_tokens();
+        res->eos_token_id = slot.task->eos_score_token_id;
+
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        if (res->eos_token_id < 0 || res->eos_token_id >= n_vocab) {
+            send_error(slot.task->id, string_format("eos_token_id (%d) is outside vocab size (%d)", res->eos_token_id, n_vocab), ERROR_TYPE_INVALID_REQUEST);
+            return;
+        }
+
+        for (int i = 0; i < batch.n_tokens; ++i) {
+            if (!batch.logits[i] || batch.seq_id[i][0] != slot.id) {
+                continue;
+            }
+
+            const float * logits = llama_get_logits_ith(slot.ctx_tgt, i);
+            if (logits == nullptr) {
+                SLT_ERR(slot, "failed to get logits, token = %d, seq_id = %d\n", batch.token[i], batch.seq_id[i][0]);
+                send_error(slot.task->id, "failed to get logits for eos_score", ERROR_TYPE_SERVER);
+                return;
+            }
+
+            res->eos_logit = logits[res->eos_token_id];
+            res->prob      = eos_score_sigmoid(res->eos_logit);
+
+            SLT_DBG(slot, "%s", "sending eos score\n");
+            queue_results.send(std::move(res));
+            return;
+        }
+
+        send_error(slot.task->id, "failed to find output logits for eos_score", ERROR_TYPE_SERVER);
+    }
+
     void send_rerank(const server_slot & slot, const llama_batch & batch) {
         auto res = std::make_unique<server_task_result_rerank>();
         res->id       = slot.task->id;
@@ -1891,6 +1938,7 @@ private:
             case SERVER_TASK_TYPE_INFILL:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_EOS_SCORE:
                 {
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
@@ -3118,6 +3166,13 @@ private:
                         continue; // continue loop of slots
                     }
 
+                    if (slot.task->type == SERVER_TASK_TYPE_EOS_SCORE) {
+                        send_eos_score(slot, batch_view);
+                        slot.release();
+                        slot.i_batch = -1;
+                        continue; // continue loop of slots
+                    }
+
                     GGML_ASSERT(slot.task->need_sampling());
 
                     // prompt evaluated for next-token prediction
@@ -3632,6 +3687,78 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     return res;
 }
 
+std::unique_ptr<server_res_generator> server_routes::handle_eos_score_impl(const server_http_req & req) {
+    auto res = create_response();
+    auto & rd = res->rd;
+
+    try {
+        const json body = json::parse(req.body);
+
+        if (!body.contains("prompt")) {
+            res->error(format_error_response("\"prompt\" is required", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        const int eos_token_id = json_value(body, "eos_token_id", -1);
+        if (eos_token_id < 0 || eos_token_id >= meta->model_vocab_n_tokens) {
+            res->error(format_error_response(
+                        string_format("\"eos_token_id\" must be in [0, %d), got %d", meta->model_vocab_n_tokens, eos_token_id),
+                        ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        const auto & prompt = body.at("prompt");
+
+        std::vector<server_tokens> inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+        if (inputs.empty()) {
+            res->error(format_error_response("\"prompt\" produced no inputs", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        std::vector<server_task> tasks;
+        tasks.reserve(inputs.size());
+        for (size_t i = 0; i < inputs.size(); i++) {
+            if (inputs[i].empty()) {
+                res->error(format_error_response("\"prompt\" produced an empty token sequence", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            server_task task = server_task(SERVER_TASK_TYPE_EOS_SCORE);
+            task.id = rd.get_new_id();
+            task.index = i;
+            task.tokens = std::move(inputs[i]);
+            task.id_slot = json_value(body, "id_slot", -1);
+            task.params.cache_prompt = json_value(body, "cache_prompt", params.cache_prompt);
+            task.eos_score_token_id = eos_token_id;
+
+            tasks.push_back(std::move(task));
+        }
+
+        rd.post_tasks(std::move(tasks));
+    } catch (const std::exception & e) {
+        res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    auto all_results = rd.wait_for_all(req.should_stop);
+    if (all_results.is_terminated) {
+        return res; // connection is closed
+    } else if (all_results.error) {
+        res->error(all_results.error->to_json());
+        return res;
+    }
+
+    json arr = json::array();
+    for (auto & result : all_results.results) {
+        GGML_ASSERT(dynamic_cast<server_task_result_eos_score*>(result.get()) != nullptr);
+        arr.push_back(result->to_json());
+    }
+
+    GGML_ASSERT(!arr.empty() && "empty results");
+    res->ok(arr.size() == 1 ? arr[0] : arr);
+    return res;
+}
+
 std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass_sleep) {
     return std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
 }
@@ -3995,6 +4122,10 @@ void server_routes::init_routes() {
             body,
             files,
             TASK_RESPONSE_TYPE_NONE);
+    };
+
+    this->post_eos_score = [this](const server_http_req & req) {
+        return handle_eos_score_impl(req);
     };
 
     this->post_completions_oai = [this](const server_http_req & req) {

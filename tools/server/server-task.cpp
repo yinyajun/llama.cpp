@@ -1862,6 +1862,20 @@ json server_task_result_rerank::to_json() {
 }
 
 //
+// server_task_result_eos_score
+//
+json server_task_result_eos_score::to_json() {
+    return json {
+        {"index",            index},
+        {"score_type",       "sigmoid_eos_logit"},
+        {"eos_token_id",     eos_token_id},
+        {"eos_logit",        eos_logit},
+        {"prob",             prob},
+        {"tokens_evaluated", n_tokens},
+    };
+}
+
+//
 // server_task_result_error
 //
 json server_task_result_error::to_json() {

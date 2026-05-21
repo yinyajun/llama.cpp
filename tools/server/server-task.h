@@ -26,6 +26,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_EOS_SCORE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -164,6 +165,9 @@ struct server_task {
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
 
+    // used by SERVER_TASK_TYPE_EOS_SCORE
+    llama_token eos_score_token_id = LLAMA_TOKEN_NULL;
+
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
@@ -186,6 +190,7 @@ struct server_task {
         switch (type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
+            case SERVER_TASK_TYPE_EOS_SCORE:
                 return true;
             default:
                 return false;
@@ -479,6 +484,15 @@ struct server_task_result_embd : server_task_result {
 struct server_task_result_rerank : server_task_result {
     float score = -1e6;
 
+    int32_t n_tokens;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_eos_score : server_task_result {
+    llama_token eos_token_id = LLAMA_TOKEN_NULL;
+    float eos_logit = 0.0f;
+    float prob = 0.0f;
     int32_t n_tokens;
 
     virtual json to_json() override;
