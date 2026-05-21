@@ -20,8 +20,13 @@
 #include <cinttypes>
 #include <cmath>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <filesystem>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 // fix problem with std::min and std::max
@@ -45,6 +50,79 @@ static float eos_score_sigmoid(float x) {
 
     const float z = std::exp(x);
     return z / (1.0f + z);
+}
+
+struct label_score_head {
+    int32_t num_labels = 0;
+    int32_t hidden_size = 0;
+    std::vector<float> weight;
+    std::vector<float> bias;
+};
+
+static uint32_t label_score_read_u32(std::ifstream & file) {
+    uint32_t value = 0;
+    file.read(reinterpret_cast<char *>(&value), sizeof(value));
+    if (!file) {
+        throw std::runtime_error("failed to read classifier head header");
+    }
+    return value;
+}
+
+static label_score_head label_score_load_head(const std::string & path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        throw std::runtime_error("failed to open classifier_head file: " + path);
+    }
+
+    const std::streamoff file_size = file.tellg();
+    file.seekg(0, std::ios::beg);
+
+    label_score_head head;
+    head.num_labels  = static_cast<int32_t>(label_score_read_u32(file));
+    head.hidden_size = static_cast<int32_t>(label_score_read_u32(file));
+
+    if (head.num_labels <= 0 || head.hidden_size <= 0) {
+        throw std::runtime_error("invalid classifier_head dimensions");
+    }
+
+    const int64_t n_weight = int64_t(head.num_labels) * int64_t(head.hidden_size);
+    const int64_t n_bias   = int64_t(head.num_labels);
+    if (n_weight > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("classifier_head is too large");
+    }
+
+    const int64_t expected_size = 8 + (n_weight + n_bias) * int64_t(sizeof(float));
+    if (file_size != expected_size) {
+        throw std::runtime_error(string_format("invalid classifier_head file size: expected %lld bytes, got %lld bytes",
+                    (long long) expected_size, (long long) file_size));
+    }
+
+    head.weight.resize((size_t) n_weight);
+    head.bias.resize((size_t) n_bias);
+
+    file.read(reinterpret_cast<char *>(head.weight.data()), head.weight.size() * sizeof(float));
+    file.read(reinterpret_cast<char *>(head.bias.data()), head.bias.size() * sizeof(float));
+    if (!file) {
+        throw std::runtime_error("failed to read classifier_head weights");
+    }
+
+    return head;
+}
+
+static std::shared_ptr<const label_score_head> label_score_get_cached_head(const std::string & path) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, std::shared_ptr<const label_score_head>> cache;
+
+    std::lock_guard<std::mutex> lock(cache_mutex);
+
+    auto it = cache.find(path);
+    if (it != cache.end()) {
+        return it->second;
+    }
+
+    auto head = std::make_shared<label_score_head>(label_score_load_head(path));
+    cache.emplace(path, head);
+    return head;
 }
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
@@ -1796,6 +1874,84 @@ private:
         send_error(slot.task->id, "failed to find output logits for eos_score", ERROR_TYPE_SERVER);
     }
 
+    void send_label_score(const server_slot & slot, const llama_batch & batch) {
+        auto res = std::make_unique<server_task_result_label_score>();
+        res->id       = slot.task->id;
+        res->index    = slot.task->index;
+        res->n_tokens = slot.task->n_tokens();
+        res->labels   = slot.task->label_score_labels;
+
+        auto head = std::static_pointer_cast<const label_score_head>(slot.task->label_score_head);
+        if (!head) {
+            send_error(slot.task->id, "missing classifier_head for label_score", ERROR_TYPE_SERVER);
+            return;
+        }
+
+        const int32_t n_embd_out = llama_model_n_embd_out(model_tgt);
+        const int32_t n_labels   = head->num_labels;
+        const int32_t n_hidden   = head->hidden_size;
+
+        if (n_hidden != n_embd_out) {
+            send_error(slot.task->id,
+                    string_format("classifier_head hidden_size (%d) does not match model embedding size (%d)", n_hidden, n_embd_out),
+                    ERROR_TYPE_INVALID_REQUEST);
+            return;
+        }
+
+        const float * embd = nullptr;
+        for (int i = 0; i < batch.n_tokens; ++i) {
+            if (!batch.logits[i] || batch.seq_id[i][0] != slot.id) {
+                continue;
+            }
+
+            const float * embd_cur = llama_get_embeddings_ith(slot.ctx_tgt, i);
+            if (embd_cur == nullptr) {
+                embd_cur = llama_get_embeddings_seq(slot.ctx_tgt, batch.seq_id[i][0]);
+            }
+            if (embd_cur != nullptr) {
+                embd = embd_cur;
+            }
+        }
+
+        if (embd == nullptr) {
+            send_error(slot.task->id, "failed to get embeddings for label_score", ERROR_TYPE_SERVER);
+            return;
+        }
+
+        res->logits.resize(n_labels);
+        res->probs.resize(n_labels);
+
+        float max_logit = -std::numeric_limits<float>::infinity();
+        for (int32_t label = 0; label < n_labels; ++label) {
+            float logit = head->bias[label];
+            const float * weight = head->weight.data() + size_t(label) * n_hidden;
+            for (int32_t h = 0; h < n_hidden; ++h) {
+                logit += embd[h] * weight[h];
+            }
+            res->logits[label] = logit;
+            max_logit = std::max(max_logit, logit);
+        }
+
+        float sum_exp = 0.0f;
+        for (int32_t label = 0; label < n_labels; ++label) {
+            const float value = std::exp(res->logits[label] - max_logit);
+            res->probs[label] = value;
+            sum_exp += value;
+        }
+
+        int32_t pred = 0;
+        for (int32_t label = 0; label < n_labels; ++label) {
+            res->probs[label] /= sum_exp;
+            if (res->probs[label] > res->probs[pred]) {
+                pred = label;
+            }
+        }
+        res->pred_label = res->labels[pred];
+
+        SLT_DBG(slot, "%s", "sending label score\n");
+        queue_results.send(std::move(res));
+    }
+
     void send_rerank(const server_slot & slot, const llama_batch & batch) {
         auto res = std::make_unique<server_task_result_rerank>();
         res->id       = slot.task->id;
@@ -1939,6 +2095,7 @@ private:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
             case SERVER_TASK_TYPE_EOS_SCORE:
+            case SERVER_TASK_TYPE_LABEL_SCORE:
                 {
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
@@ -3173,6 +3330,13 @@ private:
                         continue; // continue loop of slots
                     }
 
+                    if (slot.task->type == SERVER_TASK_TYPE_LABEL_SCORE) {
+                        send_label_score(slot, batch_view);
+                        slot.release();
+                        slot.i_batch = -1;
+                        continue; // continue loop of slots
+                    }
+
                     GGML_ASSERT(slot.task->need_sampling());
 
                     // prompt evaluated for next-token prediction
@@ -3759,6 +3923,95 @@ std::unique_ptr<server_res_generator> server_routes::handle_eos_score_impl(const
     return res;
 }
 
+std::unique_ptr<server_res_generator> server_routes::handle_label_score_impl(const server_http_req & req) {
+    auto res = create_response();
+    auto & rd = res->rd;
+
+    try {
+        const json body = json::parse(req.body);
+
+        if (!body.contains("prompt")) {
+            res->error(format_error_response("\"prompt\" is required", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        const std::string classifier_head_path = json_value(body, "classifier_head",
+                json_value(body, "classifier_head_path", std::string()));
+        if (classifier_head_path.empty()) {
+            res->error(format_error_response("\"classifier_head\" is required", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        std::shared_ptr<const label_score_head> head = label_score_get_cached_head(classifier_head_path);
+
+        std::vector<std::string> labels = json_value(body, "labels", std::vector<std::string>{
+            "RESPOND",
+            "WAIT",
+            "ASK_FOR_MORE",
+            "STOP_OR_CANCEL",
+        });
+
+        if ((int32_t) labels.size() != head->num_labels) {
+            res->error(format_error_response(
+                        string_format("\"labels\" size (%d) must match classifier_head num_labels (%d)",
+                            (int) labels.size(), head->num_labels),
+                        ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        const auto & prompt = body.at("prompt");
+
+        std::vector<server_tokens> inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+        if (inputs.empty()) {
+            res->error(format_error_response("\"prompt\" produced no inputs", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        std::vector<server_task> tasks;
+        tasks.reserve(inputs.size());
+        for (size_t i = 0; i < inputs.size(); i++) {
+            if (inputs[i].empty()) {
+                res->error(format_error_response("\"prompt\" produced an empty token sequence", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            server_task task = server_task(SERVER_TASK_TYPE_LABEL_SCORE);
+            task.id = rd.get_new_id();
+            task.index = i;
+            task.tokens = std::move(inputs[i]);
+            task.id_slot = json_value(body, "id_slot", -1);
+            task.params.cache_prompt = json_value(body, "cache_prompt", params.cache_prompt);
+            task.label_score_labels      = labels;
+            task.label_score_head        = head;
+
+            tasks.push_back(std::move(task));
+        }
+
+        rd.post_tasks(std::move(tasks));
+    } catch (const std::exception & e) {
+        res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    auto all_results = rd.wait_for_all(req.should_stop);
+    if (all_results.is_terminated) {
+        return res; // connection is closed
+    } else if (all_results.error) {
+        res->error(all_results.error->to_json());
+        return res;
+    }
+
+    json arr = json::array();
+    for (auto & result : all_results.results) {
+        GGML_ASSERT(dynamic_cast<server_task_result_label_score*>(result.get()) != nullptr);
+        arr.push_back(result->to_json());
+    }
+
+    GGML_ASSERT(!arr.empty() && "empty results");
+    res->ok(arr.size() == 1 ? arr[0] : arr);
+    return res;
+}
+
 std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass_sleep) {
     return std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
 }
@@ -4126,6 +4379,10 @@ void server_routes::init_routes() {
 
     this->post_eos_score = [this](const server_http_req & req) {
         return handle_eos_score_impl(req);
+    };
+
+    this->post_label_score = [this](const server_http_req & req) {
+        return handle_label_score_impl(req);
     };
 
     this->post_completions_oai = [this](const server_http_req & req) {

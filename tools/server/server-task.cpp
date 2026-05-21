@@ -1876,6 +1876,29 @@ json server_task_result_eos_score::to_json() {
 }
 
 //
+// server_task_result_label_score
+//
+json server_task_result_label_score::to_json() {
+    json logits_by_label = json::object();
+    json probs_by_label  = json::object();
+
+    for (size_t i = 0; i < labels.size(); ++i) {
+        logits_by_label[labels[i]] = logits[i];
+        probs_by_label[labels[i]]  = probs[i];
+    }
+
+    return json {
+        {"index",            index},
+        {"score_type",       "linear_hidden_state"},
+        {"labels",           labels},
+        {"logits",           logits_by_label},
+        {"probs",            probs_by_label},
+        {"pred_label",       pred_label},
+        {"tokens_evaluated", n_tokens},
+    };
+}
+
+//
 // server_task_result_error
 //
 json server_task_result_error::to_json() {

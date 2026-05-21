@@ -7,6 +7,8 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <memory>
+#include <vector>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -27,6 +29,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_EOS_SCORE,
+    SERVER_TASK_TYPE_LABEL_SCORE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -168,6 +171,10 @@ struct server_task {
     // used by SERVER_TASK_TYPE_EOS_SCORE
     llama_token eos_score_token_id = LLAMA_TOKEN_NULL;
 
+    // used by SERVER_TASK_TYPE_LABEL_SCORE
+    std::vector<std::string> label_score_labels;
+    std::shared_ptr<const void> label_score_head;
+
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
@@ -180,6 +187,7 @@ struct server_task {
         switch (type) {
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_LABEL_SCORE:
                 return true;
             default:
                 return false;
@@ -493,6 +501,16 @@ struct server_task_result_eos_score : server_task_result {
     llama_token eos_token_id = LLAMA_TOKEN_NULL;
     float eos_logit = 0.0f;
     float prob = 0.0f;
+    int32_t n_tokens;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_label_score : server_task_result {
+    std::vector<std::string> labels;
+    std::vector<float> logits;
+    std::vector<float> probs;
+    std::string pred_label;
     int32_t n_tokens;
 
     virtual json to_json() override;
